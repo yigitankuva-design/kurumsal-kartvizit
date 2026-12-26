@@ -10,6 +10,24 @@ const { uploadMiddleware, pdfUploadMiddleware } = require('../middleware/upload'
 const { islemKaydet } = require('../utils/islemGecmisi');
 const { basrilkSatiriUygula, kolonGenislikleriAyarla, veriCubugu, renkSkalasi, ikonSeti } = require('../utils/excelStil');
 const { mumessilPerformansi } = require('../utils/sahaAnaliz');
+const { koordinatMetniOku, konumKarsilastir } = require('../utils/konum');
+const { requireRolIzni } = require('../middleware/authMiddleware');
+
+const ZIYARET_BASLIKLARI = ['Temsilci', 'Eczane', 'Tarih', 'Not', 'Konum', 'Mesafe (m)', 'Tek Kullanımlık Bağlantı'];
+function ziyaretSatiri(r) {
+  const karsilastirma = konumKarsilastir(r, { lat: r.eczane_lat, lng: r.eczane_lng });
+  return [`${r.temsilci_ad} ${r.temsilci_soyad}`, r.eczane_ad, r.created_at, r.temsilci_notu || '',
+    karsilastirma.etiket, karsilastirma.mesafe ?? '', r.tek_kullanimlik ? 'Evet' : 'Hayır'];
+}
+
+const KONUM_BICIM_HATASI = 'Konum okunamadı. Google Haritalar\'dan kopyaladığınız biçimde girin: 41.0082, 28.9784';
+
+// Onaylı kopyalama açıkken "yazıldı" işaretini kaldırmak onayı atlatır; bunu yalnızca tam yetkili yapabilir
+async function kartIsaretiKaldirabilirMi(req) {
+  if (!req.session.rol || req.session.rol === 'tam_yetkili') return true;
+  const f = await pool.query('SELECT kart_kopyalama_onayli FROM firmalar WHERE id = $1', [req.session.firmaId]);
+  return !f.rows[0]?.kart_kopyalama_onayli;
+}
 
 // pdfkit'in yerleşik fontları (Helvetica) Türkçe'ye özgü karakterleri (ı, ş, ğ vb.)
 // desteklemediği için PDF çıktısında sadeleştirilmiş (ASCII) metin kullanılır.
@@ -80,17 +98,22 @@ router.post('/eczaci-icerik', async (req, res) => {
 
 // Eczane ekle
 router.post('/eczane-ekle', async (req, res) => {
-  const { ad, adres } = req.body;
+  const { ad, adres, konum } = req.body;
   if (!ad || !ad.trim()) {
     req.flash('error', 'Eczane adı zorunlu.');
+    return res.redirect('/?tab=raf');
+  }
+  const koordinat = koordinatMetniOku(konum);
+  if (konum?.trim() && !koordinat) {
+    req.flash('error', KONUM_BICIM_HATASI);
     return res.redirect('/?tab=raf');
   }
   try {
     const kod = await benzersizEczaneKoduUret();
     const eczaciKod = await benzersizEczaciKoduUret();
     await pool.query(
-      'INSERT INTO eczaneler (firma_id, ad, adres, kod, eczaci_kod) VALUES ($1, $2, $3, $4, $5)',
-      [req.session.firmaId, ad.trim(), adres || null, kod, eczaciKod]
+      'INSERT INTO eczaneler (firma_id, ad, adres, kod, eczaci_kod, lat, lng) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+      [req.session.firmaId, ad.trim(), adres || null, kod, eczaciKod, koordinat?.lat ?? null, koordinat?.lng ?? null]
     );
     req.flash('success', `${ad} eklendi.`);
   } catch (err) {
@@ -116,6 +139,75 @@ router.post('/eczane/:id/duzenle', async (req, res) => {
   } catch (err) {
     console.error(err);
     req.flash('error', 'Güncellenemedi.');
+  }
+  res.redirect('/?tab=raf');
+});
+
+// Eczane konumu — boş gönderilirse konum silinir
+router.post('/eczane/:id/konum', async (req, res) => {
+  const metin = (req.body.konum || '').trim();
+  const koordinat = koordinatMetniOku(metin);
+  if (metin && !koordinat) {
+    req.flash('error', KONUM_BICIM_HATASI);
+    return res.redirect('/?tab=raf');
+  }
+  try {
+    const sonuc = await pool.query(
+      'UPDATE eczaneler SET lat=$1, lng=$2 WHERE id=$3 AND firma_id=$4 RETURNING ad',
+      [koordinat?.lat ?? null, koordinat?.lng ?? null, req.params.id, req.session.firmaId]
+    );
+    if (sonuc.rows.length) {
+      await islemKaydet(req.session.firmaId, 'eczane_konumu_degisti', 'eczane', Number(req.params.id), sonuc.rows[0].ad);
+      req.flash('success', koordinat ? 'Eczane konumu kaydedildi.' : 'Eczane konumu silindi.');
+    } else {
+      req.flash('error', 'Eczane bulunamadı.');
+    }
+  } catch (err) {
+    console.error(err);
+    req.flash('error', 'Konum kaydedilemedi.');
+  }
+  res.redirect('/?tab=raf');
+});
+
+// Okutma bağlantısı ve kart kopyalama ayarları
+router.post('/kart-guvenligi', requireRolIzni('tam_yetkili'), async (req, res) => {
+  const baglanti = req.body.okutma_baglantisi_zorunlu === 'true';
+  const kopyalama = req.body.kart_kopyalama_onayli === 'true';
+  try {
+    await pool.query(
+      'UPDATE firmalar SET okutma_baglantisi_zorunlu=$1, kart_kopyalama_onayli=$2 WHERE id=$3',
+      [baglanti, kopyalama, req.session.firmaId]
+    );
+    await islemKaydet(req.session.firmaId, 'kart_guvenligi_degisti', null, null,
+      `tek kullanımlık bağlantı=${baglanti ? 'zorunlu' : 'isteğe bağlı'}, kopyalama onayı=${kopyalama ? 'açık' : 'kapalı'}`);
+    req.flash('success', 'Kart güvenliği ayarları güncellendi.');
+  } catch (err) {
+    console.error(err);
+    req.flash('error', 'Güncellenemedi.');
+  }
+  res.redirect('/?tab=raf');
+});
+
+// Kart yeniden yazma talebine karar
+router.post('/kart-talebi/:id/:karar', requireRolIzni('tam_yetkili'), async (req, res) => {
+  const durum = { onayla: 'onaylandi', reddet: 'reddedildi' }[req.params.karar];
+  if (!durum) return res.redirect('/?tab=raf');
+  try {
+    const sonuc = await pool.query(
+      `UPDATE kart_yazma_talepleri SET durum=$1, karar_tarihi=NOW()
+       WHERE id=$2 AND firma_id=$3 AND durum='beklemede' RETURNING tip, hedef_id`,
+      [durum, req.params.id, req.session.firmaId]
+    );
+    if (sonuc.rows.length) {
+      const { tip, hedef_id } = sonuc.rows[0];
+      await islemKaydet(req.session.firmaId, `kart_talebi_${durum}`, tip, hedef_id);
+      req.flash('success', durum === 'onaylandi' ? 'Kart yazımı onaylandı.' : 'Talep reddedildi.');
+    } else {
+      req.flash('error', 'Bekleyen talep bulunamadı.');
+    }
+  } catch (err) {
+    console.error(err);
+    req.flash('error', 'İşlem başarısız.');
   }
   res.redirect('/?tab=raf');
 });
@@ -188,7 +280,8 @@ router.post('/eczaci-pdf', guvenliUpload(eczaciPdfUpload, 'eczaci_pdf', '/?tab=i
 router.get('/ziyaretler-excel', async (req, res) => {
   try {
     const result = await pool.query(
-      `SELECT c.ad AS temsilci_ad, c.soyad AS temsilci_soyad, e.ad AS eczane_ad, z.created_at, z.temsilci_notu
+      `SELECT c.ad AS temsilci_ad, c.soyad AS temsilci_soyad, e.ad AS eczane_ad, z.created_at, z.temsilci_notu,
+              z.lat, z.lng, z.tek_kullanimlik, e.lat AS eczane_lat, e.lng AS eczane_lng
        FROM ziyaretler z
        JOIN calisanlar c ON c.id = z.calisan_id
        JOIN eczaneler e ON e.id = z.eczane_id
@@ -198,9 +291,9 @@ router.get('/ziyaretler-excel', async (req, res) => {
     );
     const wb = new ExcelJS.Workbook();
     const ws = wb.addWorksheet('Ziyaretler');
-    basrilkSatiriUygula(ws, ['Temsilci', 'Eczane', 'Tarih', 'Not']);
+    basrilkSatiriUygula(ws, ZIYARET_BASLIKLARI);
     result.rows.forEach(r => {
-      ws.addRow([`${r.temsilci_ad} ${r.temsilci_soyad}`, r.eczane_ad, r.created_at, r.temsilci_notu || '']).getCell(3).numFmt = 'dd.mm.yyyy hh:mm';
+      ws.addRow(ziyaretSatiri(r)).getCell(3).numFmt = 'dd.mm.yyyy hh:mm';
     });
     kolonGenislikleriAyarla(ws);
     const buffer = await wb.xlsx.writeBuffer();
@@ -220,7 +313,8 @@ router.get('/rapor-excel', async (req, res) => {
     const firmaId = req.session.firmaId;
 
     const ziyaretlerSonuc = await pool.query(
-      `SELECT c.ad AS temsilci_ad, c.soyad AS temsilci_soyad, e.ad AS eczane_ad, z.created_at, z.temsilci_notu
+      `SELECT c.ad AS temsilci_ad, c.soyad AS temsilci_soyad, e.ad AS eczane_ad, z.created_at, z.temsilci_notu,
+              z.lat, z.lng, z.tek_kullanimlik, e.lat AS eczane_lat, e.lng AS eczane_lng
        FROM ziyaretler z
        JOIN calisanlar c ON c.id = z.calisan_id
        JOIN eczaneler e ON e.id = z.eczane_id
@@ -369,9 +463,9 @@ router.get('/rapor-excel', async (req, res) => {
     kolonGenislikleriAyarla(wsPerf);
 
     const wsZiyaret = wb.addWorksheet('Ziyaretler');
-    basrilkSatiriUygula(wsZiyaret, ['Temsilci', 'Eczane', 'Tarih', 'Not']);
+    basrilkSatiriUygula(wsZiyaret, ZIYARET_BASLIKLARI);
     ziyaretlerSonuc.rows.forEach(r => {
-      wsZiyaret.addRow([`${r.temsilci_ad} ${r.temsilci_soyad}`, r.eczane_ad, r.created_at, r.temsilci_notu || '']).getCell(3).numFmt = 'dd.mm.yyyy hh:mm';
+      wsZiyaret.addRow(ziyaretSatiri(r)).getCell(3).numFmt = 'dd.mm.yyyy hh:mm';
     });
     kolonGenislikleriAyarla(wsZiyaret);
 
@@ -605,6 +699,10 @@ router.post('/eczane/:id/eczaci-kod-uret', async (req, res) => {
 router.post('/calisan/:id/kart-isaretle', async (req, res) => {
   const yazildi = req.body.yazildi === 'true';
   try {
+    if (!yazildi && !(await kartIsaretiKaldirabilirMi(req))) {
+      req.flash('error', 'Bu işlem için tam yetkili kullanıcı gerekli.');
+      return res.redirect('/?tab=istatistik');
+    }
     await pool.query(
       'UPDATE calisanlar SET karta_yazildi = $1 WHERE id = $2 AND firma_id = $3',
       [yazildi, req.params.id, req.session.firmaId]
@@ -620,6 +718,10 @@ router.post('/eczane/:id/kart-isaretle', async (req, res) => {
   const yazildi = req.body.yazildi === 'true';
   const tip = req.body.tip === 'eczaci' ? 'eczaci' : 'musteri';
   try {
+    if (!yazildi && !(await kartIsaretiKaldirabilirMi(req))) {
+      req.flash('error', 'Bu işlem için tam yetkili kullanıcı gerekli.');
+      return res.redirect('/?tab=raf');
+    }
     await pool.query(
       `UPDATE eczaneler SET ${tip}_karta_yazildi = $1 WHERE id = $2 AND firma_id = $3`,
       [yazildi, req.params.id, req.session.firmaId]
@@ -633,8 +735,8 @@ router.post('/eczane/:id/kart-isaretle', async (req, res) => {
 
 router.get('/eczane-sablon', async (req, res) => {
   const buffer = await aoaToXlsxBuffer([
-    ['ad', 'adres'],
-    ['Örnek Eczane', 'Merkez Mah. No:1'],
+    ['ad', 'adres', 'konum'],
+    ['Örnek Eczane', 'Merkez Mah. No:1', '41.0082, 28.9784'],
   ], 'Eczaneler');
   res.setHeader('Content-Disposition', 'attachment; filename="eczaneler-sablon.xlsx"');
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
@@ -653,8 +755,8 @@ router.post('/eczane-toplu-yukle', excelUpload.single('excel'), async (req, res)
       const kod = await benzersizEczaneKoduUret();
       const eczaciKod = await benzersizEczaciKoduUret();
       await pool.query(
-        'INSERT INTO eczaneler (firma_id, ad, adres, kod, eczaci_kod, onayli) VALUES ($1,$2,$3,$4,$5, false)',
-        [req.session.firmaId, e.ad, e.adres, kod, eczaciKod]
+        'INSERT INTO eczaneler (firma_id, ad, adres, kod, eczaci_kod, lat, lng, onayli) VALUES ($1,$2,$3,$4,$5,$6,$7, false)',
+        [req.session.firmaId, e.ad, e.adres, kod, eczaciKod, e.konum?.lat ?? null, e.konum?.lng ?? null]
       );
       eklenen++;
     } catch (err) {

@@ -1,4 +1,5 @@
 const ExcelJS = require('exceljs');
+const { koordinatMetniOku } = require('./konum');
 
 function hucreDegeri(v) {
   if (v === null || v === undefined) return '';
@@ -86,10 +87,14 @@ async function eczaneExcelParse(buffer) {
       hatalar.push(`Satır ${i + 2}: ad zorunlu`);
       return;
     }
-    eczaneler.push({
-      ad,
-      adres: String(row['adres'] || '').trim() || null,
-    });
+    const eczane = { ad, adres: String(row['adres'] || '').trim() || null };
+    const konumMetni = String(row['konum'] || '').trim();
+    if (konumMetni) {
+      eczane.konum = koordinatMetniOku(konumMetni);
+      // Eczane yine eklenir, konumu panelden girilebilir
+      if (!eczane.konum) hatalar.push(`Satır ${i + 2}: konum okunamadı (${konumMetni})`);
+    }
+    eczaneler.push(eczane);
   });
 
   return { eczaneler, hatalar };

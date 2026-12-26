@@ -1030,7 +1030,8 @@ function jsonAttr(obj) {
       </table>
     </details>
     <% } %>
-    </div>
+
+    </div>
 
   <!-- TAB: İSTATİSTİK -->
   <% } else if (tab === 'istatistik') { %>
@@ -1140,6 +1141,12 @@ function jsonAttr(obj) {
          calisan_pasife_alindi: 'Çalışan pasife alındı',
          calisan_sifre_degisti: 'Çalışan giriş şifresi değiştirildi',
          eczane_silindi: 'Eczane silindi',
+         eczane_konumu_degisti: 'Eczane konumu değiştirildi',
+         kart_guvenligi_degisti: 'Kart güvenliği ayarı değiştirildi',
+         kart_talebi_onaylandi: 'Kart yeniden yazma onaylandı',
+         kart_talebi_reddedildi: 'Kart yeniden yazma reddedildi',
+         kart_yeniden_yazildi: 'Kart yeniden yazıldı',
+         onaysiz_kart_yazimi: 'Onaysız kart yazımı bildirildi',
          eczane_toplu_onayla: 'Eczaneler toplu onaylandı',
          eczane_toplu_pasife_al: 'Eczaneler toplu pasife alındı',
          eczane_toplu_aktif_yap: 'Eczaneler toplu aktif edildi',
@@ -1451,9 +1458,45 @@ function jsonAttr(obj) {
       <form method="POST" action="/kurumsal/eczane-ekle" style="display:flex;gap:8px;flex-wrap:wrap">
         <input name="ad" placeholder="Eczane adı *" required>
         <input name="adres" placeholder="Adres">
+        <input name="konum" placeholder="Konum: 41.0082, 28.9784" title="Google Haritalar'da eczaneye sağ tıklayıp koordinatı kopyalayın">
         <button type="submit" class="btn btn-gold">Ekle</button>
       </form>
     </div>
+
+    <% if (!rol || rol === 'tam_yetkili') { %>
+    <% const kartTipEtiketleri = { calisan: 'Çalışan kartı', musteri: 'Raf kartı', eczaci: 'Eczacı kartı' }; %>
+    <% if (kartTalepleri.length) { %>
+    <div class="table-wrap" style="margin-bottom:16px">
+      <h3 style="padding:16px 20px">Kart yeniden yazma talepleri (<%= kartTalepleri.length %>)</h3>
+      <table>
+        <thead><tr><th>Kart</th><th>İsteyen</th><th>Neden</th><th>Tarih</th><th></th></tr></thead>
+        <tbody>
+          <% kartTalepleri.forEach(t => { %>
+          <tr>
+            <td><span class="td-name"><%= t.kart_adi || '-' %></span><div class="td-sub"><%= kartTipEtiketleri[t.tip] %></div></td>
+            <td><%= t.isteyen || 'Bayi' %></td>
+            <td><%= t.neden || '-' %></td>
+            <td class="td-sub"><%= new Date(t.created_at).toLocaleString('tr-TR') %></td>
+            <td><div class="td-actions">
+              <form method="POST" action="/kurumsal/kart-talebi/<%= t.id %>/onayla"><button type="submit" class="btn btn-gold btn-sm">Onayla</button></form>
+              <form method="POST" action="/kurumsal/kart-talebi/<%= t.id %>/reddet"><button type="submit" class="btn btn-border btn-sm">Reddet</button></form>
+            </div></td>
+          </tr>
+          <% }) %>
+        </tbody>
+      </table>
+    </div>
+    <% } %>
+    <div class="table-wrap" style="padding:20px;margin-bottom:16px;max-width:560px">
+      <h3 style="margin-bottom:12px">Kart Güvenliği</h3>
+      <form method="POST" action="/kurumsal/kart-guvenligi" style="display:flex;flex-direction:column;gap:12px;align-items:flex-start">
+        <label style="display:flex;gap:8px;font-size:14px"><input type="checkbox" name="kart_kopyalama_onayli" value="true" <%= firma.kart_kopyalama_onayli ? 'checked' : '' %>> <span>Yazılmış bir kartın yeniden yazılması yönetici onayı gerektirsin</span></label>
+        <label style="display:flex;gap:8px;font-size:14px"><input type="checkbox" name="okutma_baglantisi_zorunlu" value="true" <%= firma.okutma_baglantisi_zorunlu ? 'checked' : '' %>> <span>Ziyaret kaydı için tek kullanımlık okutma bağlantısı zorunlu olsun</span></label>
+        <div class="td-sub">Bu iki ayarı, tüm mümessiller güncel Visite uygulamasına geçtikten sonra açın. Eski uygulama tek kullanımlık bağlantı gönderemez, ziyareti kaydedilmez.</div>
+        <button type="submit" class="btn btn-gold">Kaydet</button>
+      </form>
+    </div>
+    <% } %>
     <% const eczaneAramaMetni = (ara || '').toLocaleLowerCase('tr').trim(); %>
     <% const eczanelerFiltreli = eczaneAramaMetni
          ? eczaneler.filter(e => (e.ad || '').toLocaleLowerCase('tr').startsWith(eczaneAramaMetni))
@@ -1496,6 +1539,12 @@ function jsonAttr(obj) {
           </tr>
           <template id="ecTpl-<%= e.id %>" data-ad="<%= e.ad.replace(/"/g, '&quot;') %>">
             <div class="detay-field"><div class="fl">Adres</div><div class="fv"><%= e.adres || '-' %></div></div>
+            <div class="detay-field"><div class="fl">Konum</div><div class="fv">
+              <form method="POST" action="/kurumsal/eczane/<%= e.id %>/konum" style="display:flex;gap:6px;flex-wrap:wrap">
+                <input name="konum" value="<%= e.lat != null && e.lng != null ? e.lat + ', ' + e.lng : '' %>" placeholder="41.0082, 28.9784" title="Google Haritalar'da eczaneye sağ tıklayıp koordinatı kopyalayın">
+                <button type="submit" class="btn btn-border btn-sm">Kaydet</button>
+              </form>
+            </div></div>
             <% if (!e.onayli) { %>
             <div class="detay-field"><div class="fl">Onay</div><div class="fv"><span class="badge badge-beklemede">Onay Bekliyor</span> <button type="button" class="btn btn-border btn-sm" onclick="eczaneTekIslem(<%= e.id %>, 'onayla')">Onayla</button></div></div>
             <% } %>
@@ -1592,7 +1641,7 @@ function jsonAttr(obj) {
       <% const chipler = [
         ['1','⭐ En çok ziyaret'],
         ['4','🏆 En aktif eczaneler'], ['5','💊 En çok ürün'], ['6','🪪 Kartı eksik'],
-        ['7','🗺️ Bölge performansı'], ['9','📊 Grafikler']
+        ['7','🗺️ Bölge performansı'], ['10','📍 Konum kontrolü'], ['9','📊 Grafikler']
       ]; %>
       <% chipler.forEach(([no, etiket], i) => { %>
         <button class="soru-chip <%= i === 0 ? 'active' : '' %>" data-soru="<%= no %>" onclick="soruGoster('<%= no %>')"><%= etiket %></button>
@@ -1650,6 +1699,26 @@ function jsonAttr(obj) {
         <thead><tr><th>Bölge Müdürü</th><th>Ekip ziyareti (90g)</th></tr></thead>
         <tbody>
           <% (AS.bolgePerformans || []).forEach(r => { %><tr><td><%= r.ad %> <%= r.soyad %></td><td><%= r.ekipZiyaret %></td></tr><% }) %>
+        </tbody>
+      </table></div>
+    </div>
+    <!-- 10: Konum kontrolü -->
+    <div class="soru-rapor" data-soru="10" style="display:none">
+      <div class="td-sub" style="margin-bottom:10px">Son 100 ziyaret. Eczaneye 250 metreden uzak kayıtlar işaretlenir, ziyaret engellenmez. Kapalı alanda telefon konumu sapabilir.</div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Mümessil</th><th>Eczane</th><th>Tarih</th><th>Konum</th><th>Mesafe</th><th>Tek kullanımlık</th></tr></thead>
+        <tbody>
+          <% const konumRenkleri = { uygun: 'var(--success)', uzak: 'var(--danger)' }; %>
+          <% sahaIstatistik.konumKontrol.forEach(z => { %>
+          <tr>
+            <td><%= z.ad %> <%= z.soyad %></td><td><%= z.eczaneAd %></td>
+            <td class="td-sub"><%= new Date(z.tarih).toLocaleString('tr-TR') %></td>
+            <td style="font-weight:600;color:<%= konumRenkleri[z.durum] || 'var(--text-faint)' %>"><%= z.etiket %></td>
+            <td><%= z.mesafe == null ? '-' : z.mesafe.toLocaleString('tr-TR') + ' m' %></td>
+            <td><%= z.tekKullanimlik ? '✓' : '-' %></td>
+          </tr>
+          <% }) %>
+          <% if (!sahaIstatistik.konumKontrol.length) { %><tr><td colspan="6">Henüz ziyaret yok.</td></tr><% } %>
         </tbody>
       </table></div>
     </div>

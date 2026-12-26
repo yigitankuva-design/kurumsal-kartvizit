@@ -18,6 +18,8 @@ const superadminRoutes = require('./routes/superadmin');
 const bayiRoutes = require('./routes/bayi');
 const mobilApiRoutes = require('./routes/mobilApi');
 const kurumsalRoutes = require('./routes/kurumsal');
+const { bekleyenTalepler } = require('./utils/kartKopyalama');
+const { konumKarsilastir } = require('./utils/konum');
 const kullaniciRoutes = require('./routes/kullanicilar');
 const { router: odemeRoutes } = require('./routes/odeme');
 const publicRoutes = require('./routes/public');
@@ -376,6 +378,7 @@ app.get('/', async (req, res) => {
     }
 
     let eczaneler = [];
+    let kartTalepleri = [];
     if (tab === 'raf' && firma.paket === 'kurumsal') {
       const eczanelerResult = await pool.query(
         `SELECT e.*, (SELECT COUNT(*) FROM raf_okutmalar r WHERE r.eczane_id = e.id) as okutma_sayisi,
@@ -384,6 +387,7 @@ app.get('/', async (req, res) => {
         [req.session.firmaId]
       );
       eczaneler = eczanelerResult.rows;
+      if (!req.session.rol || req.session.rol === 'tam_yetkili') kartTalepleri = await bekleyenTalepler(req.session.firmaId);
     }
 
     const urunlerSonuc = firma.paket === 'kurumsal'
@@ -413,7 +417,7 @@ app.get('/', async (req, res) => {
       };
     }
 
-    let sahaIstatistik = { gunlukZiyaret: [], temsilciZiyaret: [], eczaneOkutma: [], tiklamaDagilimi: [], tiklamaDagilimiEczaneBazli: [], ziyaretEdilmeyenEczaneler: [], ziyaretNotlari: [], performans: [], akilliSorular: null, kpi: null };
+    let sahaIstatistik = { gunlukZiyaret: [], temsilciZiyaret: [], eczaneOkutma: [], tiklamaDagilimi: [], tiklamaDagilimiEczaneBazli: [], ziyaretEdilmeyenEczaneler: [], ziyaretNotlari: [], konumKontrol: [], performans: [], akilliSorular: null, kpi: null };
     if (tab === 'saha' && firma.paket === 'kurumsal') {
       const gunlukResult = await pool.query(
         `SELECT TO_CHAR(z.created_at, 'YYYY-MM-DD') AS gun, COUNT(*) AS sayi
@@ -469,7 +473,21 @@ app.get('/', async (req, res) => {
          ORDER BY z.created_at DESC LIMIT 20`,
         [req.session.firmaId]
       );
+      const konumResult = await pool.query(
+        `SELECT c.ad, c.soyad, e.ad AS eczane_ad, z.created_at, z.lat, z.lng, z.tek_kullanimlik,
+                e.lat AS eczane_lat, e.lng AS eczane_lng
+         FROM ziyaretler z
+         JOIN calisanlar c ON c.id = z.calisan_id
+         JOIN eczaneler e ON e.id = z.eczane_id
+         WHERE c.firma_id = $1
+         ORDER BY z.created_at DESC LIMIT 100`,
+        [req.session.firmaId]
+      );
       sahaIstatistik = {
+        konumKontrol: konumResult.rows.map(r => ({
+          ad: r.ad, soyad: r.soyad, eczaneAd: r.eczane_ad, tarih: r.created_at, tekKullanimlik: r.tek_kullanimlik,
+          ...konumKarsilastir(r, { lat: r.eczane_lat, lng: r.eczane_lng }),
+        })),
         gunlukZiyaret: gunlukResult.rows.map(r => ({ gun: r.gun, sayi: Number(r.sayi) })),
         temsilciZiyaret: temsilciResult.rows.map(r => ({ ad: r.ad, soyad: r.soyad, sayi: Number(r.sayi) })),
         eczaneOkutma: eczaneIstatistikResult.rows.map(r => ({ ad: r.ad, sayi: Number(r.sayi) })),
@@ -589,7 +607,7 @@ app.get('/', async (req, res) => {
     res.render('public/dashboard', {
       layout: false, firma, calisanlar, aktifSayisi, pasifSayisi,
       toplamGoruntulenme, tab, linkAnalytics, eczaneler, sahaIstatistik, urunler: urunlerSonuc.rows,
-      indirimIstatistik, ara, sayfa, islemGecmisi, genelBakis, kullanicilarListesi, hiyerarsiAgaci, rol: req.session.rol
+      indirimIstatistik, ara, sayfa, islemGecmisi, genelBakis, kullanicilarListesi, hiyerarsiAgaci, kartTalepleri, rol: req.session.rol
     });
   } catch (err) {
     console.error(err);
