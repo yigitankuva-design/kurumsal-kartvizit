@@ -6,6 +6,10 @@ const { bayiTokenUret, calisanTokenUret, firmaTokenUret, firmaTokenDogrula } = r
 const { createJsonLimiter } = require('../middleware/rateLimiter');
 const { requireBayiToken, requireCalisanToken, requireFirmaToken } = require('../middleware/tokenAuth');
 const { uploadMiddleware } = require('../middleware/upload');
+const { koordinatDogrula, konumKarsilastir } = require('../utils/konum');
+const { GECERLILIK_SANIYE, okutmaTokeniUret, tokenleZiyaretKaydet } = require('../utils/okutmaBaglantisi');
+const { KART_TIPLERI, kartGetir, kartiYazildiIsaretle, acikTalepGetir, talepAc, onayiKullan } = require('../utils/kartKopyalama');
+const { islemKaydet } = require('../utils/islemGecmisi');
 const { calisanAltZinciriIdleri, amiriGecerliMi } = require('../utils/hiyerarsi');
 const {
   profilOlustur,
@@ -260,31 +264,81 @@ router.post('/profil-olustur', requireBayiToken, mobilProfilLimiter, fotoUploadG
   }
 });
 
-router.post('/ziyaret-kaydet', requireCalisanToken, mobilProfilLimiter, async (req, res) => {
-  const { eczane_kod, not, lat, lng } = req.body;
-  if (!eczane_kod) {
+const okutmaBaglantisiLimiter = createJsonLimiter('Çok fazla işlem yaptınız. Lütfen biraz sonra tekrar deneyin.');
+
+// Mümessilin kendi firmasına ait eczaneyi bulur; bulunamazsa cevabı yazar ve null döner
+async function ziyaretEczanesiGetir(req, res) {
+  const calisanResult = await pool.query(
+    'SELECT c.firma_id, f.okutma_baglantisi_zorunlu FROM calisanlar c JOIN firmalar f ON f.id = c.firma_id WHERE c.id = $1',
+    [req.calisanId]
+  );
+  if (!calisanResult.rows.length) {
+    res.status(401).json({ ok: false, error: 'Çalışan bulunamadı.' });
+    return null;
+  }
+  const eczaneResult = await pool.query('SELECT id, firma_id, ad, lat, lng FROM eczaneler WHERE kod = $1', [req.body.eczane_kod]);
+  if (!eczaneResult.rows.length) {
+    res.status(404).json({ ok: false, error: 'Eczane bulunamadı.' });
+    return null;
+  }
+  const eczane = eczaneResult.rows[0];
+  if (eczane.firma_id !== calisanResult.rows[0].firma_id) {
+    res.status(403).json({ ok: false, error: 'Bu eczaneye ziyaret kaydedemezsiniz.' });
+    return null;
+  }
+  return { eczane, baglantiZorunlu: calisanResult.rows[0].okutma_baglantisi_zorunlu };
+}
+
+// Kart okutulunca ziyaret kaydı için bir kez geçerli, kısa süreli token verir
+router.post('/okutma-baglantisi', requireCalisanToken, okutmaBaglantisiLimiter, async (req, res) => {
+  if (!req.body.eczane_kod) {
     return res.status(400).json({ ok: false, error: 'Eczane kodu zorunlu.' });
   }
   try {
-    const calisanResult = await pool.query('SELECT firma_id FROM calisanlar WHERE id = $1', [req.calisanId]);
-    if (!calisanResult.rows.length) {
-      return res.status(401).json({ ok: false, error: 'Çalışan bulunamadı.' });
+    const bulunan = await ziyaretEczanesiGetir(req, res);
+    if (!bulunan) return;
+    const token = await okutmaTokeniUret(req.calisanId, bulunan.eczane.id);
+    res.status(201).json({
+      ok: true, okutma_token: token, gecerlilik_saniye: GECERLILIK_SANIYE, eczaneAdi: bulunan.eczane.ad,
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ ok: false, error: 'Sunucu hatası.' });
+  }
+});
+
+router.post('/ziyaret-kaydet', requireCalisanToken, mobilProfilLimiter, async (req, res) => {
+  const { eczane_kod, okutma_token, lat, lng } = req.body;
+  if (!eczane_kod && !okutma_token) {
+    return res.status(400).json({ ok: false, error: 'Eczane kodu zorunlu.' });
+  }
+  const not = req.body.not?.trim() || null;
+  const konum = koordinatDogrula(lat, lng);
+  try {
+    let eczane;
+    if (okutma_token) {
+      eczane = await tokenleZiyaretKaydet({
+        token: okutma_token, calisanId: req.calisanId, eczaneKod: eczane_kod, not, konum,
+      });
+      if (!eczane) {
+        return res.status(409).json({ ok: false, error: 'Okutma bağlantısı kullanılmış veya süresi dolmuş. Kartı yeniden okutun.' });
+      }
+    } else {
+      const bulunan = await ziyaretEczanesiGetir(req, res);
+      if (!bulunan) return;
+      if (bulunan.baglantiZorunlu) {
+        return res.status(409).json({ ok: false, error: 'Firmanız tek kullanımlık okutma bağlantısı istiyor. Uygulamayı güncelleyip kartı yeniden okutun.' });
+      }
+      eczane = bulunan.eczane;
+      await pool.query(
+        'INSERT INTO ziyaretler (calisan_id, eczane_id, temsilci_notu, lat, lng) VALUES ($1, $2, $3, $4, $5)',
+        [req.calisanId, eczane.id, not, konum?.lat ?? null, konum?.lng ?? null]
+      );
     }
-    const eczaneResult = await pool.query('SELECT id, firma_id, ad FROM eczaneler WHERE kod = $1', [eczane_kod]);
-    if (!eczaneResult.rows.length) {
-      return res.status(404).json({ ok: false, error: 'Eczane bulunamadı.' });
-    }
-    const eczane = eczaneResult.rows[0];
-    if (eczane.firma_id !== calisanResult.rows[0].firma_id) {
-      return res.status(403).json({ ok: false, error: 'Bu eczaneye ziyaret kaydedemezsiniz.' });
-    }
-    const latSayi = lat !== undefined && lat !== null && lat !== '' ? Number(lat) : null;
-    const lngSayi = lng !== undefined && lng !== null && lng !== '' ? Number(lng) : null;
-    await pool.query(
-      'INSERT INTO ziyaretler (calisan_id, eczane_id, temsilci_notu, lat, lng) VALUES ($1, $2, $3, $4, $5)',
-      [req.calisanId, eczane.id, not?.trim() || null, latSayi, lngSayi]
-    );
-    res.status(201).json({ ok: true, eczaneAdi: eczane.ad });
+    const karsilastirma = konumKarsilastir(konum || {}, eczane);
+    res.status(201).json({
+      ok: true, eczaneAdi: eczane.ad, konum_durumu: karsilastirma.durum, mesafe_metre: karsilastirma.mesafe,
+    });
   } catch (err) {
     console.error(err);
     res.status(500).json({ ok: false, error: 'Sunucu hatası.' });
@@ -364,13 +418,20 @@ router.get('/ekibim/:calisanId/ziyaretler', requireCalisanToken, async (req, res
     if (!gecerli) return res.status(403).json({ ok: false, error: 'Bu kişinin ziyaretlerini görüntüleme yetkiniz yok.' });
 
     const result = await pool.query(
-      `SELECT e.ad AS eczane_adi, z.created_at, z.temsilci_notu, z.lat, z.lng
+      `SELECT e.ad AS eczane_adi, z.created_at, z.temsilci_notu, z.lat, z.lng,
+              z.tek_kullanimlik, e.lat AS eczane_lat, e.lng AS eczane_lng
        FROM ziyaretler z JOIN eczaneler e ON e.id = z.eczane_id
        WHERE z.calisan_id = $1
        ORDER BY z.created_at DESC`,
       [req.params.calisanId]
     );
-    res.json({ ok: true, ziyaretler: result.rows });
+    res.json({
+      ok: true,
+      ziyaretler: result.rows.map(({ eczane_lat, eczane_lng, ...z }) => {
+        const karsilastirma = konumKarsilastir(z, { lat: eczane_lat, lng: eczane_lng });
+        return { ...z, konum_durumu: karsilastirma.durum, mesafe_metre: karsilastirma.mesafe };
+      }),
+    });
   } catch (err) {
     console.error(err);
     res.status(500).json({ ok: false, error: 'Sunucu hatası.' });
@@ -420,7 +481,7 @@ async function tokenSahibiCoz(token) {
   }
   if (payload.calisanId != null) {
     const c = await pool.query('SELECT firma_id FROM calisanlar WHERE id = $1', [payload.calisanId]);
-    return c.rows.length ? { tur: 'calisan', firmaId: c.rows[0].firma_id } : null;
+    return c.rows.length ? { tur: 'calisan', firmaId: c.rows[0].firma_id, calisanId: payload.calisanId } : null;
   }
   if (payload.bayiId != null) {
     return { tur: 'bayi', bayiId: payload.bayiId };
@@ -428,46 +489,79 @@ async function tokenSahibiCoz(token) {
   return null;
 }
 
-router.post('/kart-yazildi', kartYazildiLimiter, async (req, res) => {
+// tip + id ile gelen kartı bulur, token sahibinin yetkisini doğrular, req.kart / req.sahip doldurur
+async function kartYetkisi(req, res, next) {
   const { tip, id } = req.body;
-  const kilitli = req.body.kilitli === true || req.body.kilitli === 'true';
-  if (!tip || !id || !['calisan', 'musteri', 'eczaci'].includes(tip)) {
+  if (!id || !Object.hasOwn(KART_TIPLERI, tip)) {
     return res.status(400).json({ ok: false, error: 'tip ve id zorunlu.' });
   }
-  const header = req.headers.authorization || '';
-  const [bearerTip, token] = header.split(' ');
+  const [bearerTip, token] = (req.headers.authorization || '').split(' ');
   if (bearerTip !== 'Bearer' || !token) {
     return res.status(401).json({ ok: false, error: 'Giriş gerekli.' });
   }
-  const sahip = await tokenSahibiCoz(token);
-  if (!sahip) {
-    return res.status(401).json({ ok: false, error: 'Oturum geçersiz veya süresi dolmuş.' });
-  }
   try {
-    const hedefFirmaId = tip === 'calisan'
-      ? (await pool.query('SELECT firma_id FROM calisanlar WHERE id = $1', [id])).rows[0]?.firma_id
-      : (await pool.query('SELECT firma_id FROM eczaneler WHERE id = $1', [id])).rows[0]?.firma_id;
-    if (!hedefFirmaId) {
+    const sahip = await tokenSahibiCoz(token);
+    if (!sahip) {
+      return res.status(401).json({ ok: false, error: 'Oturum geçersiz veya süresi dolmuş.' });
+    }
+    const kart = await kartGetir(tip, id);
+    if (!kart) {
       return res.status(404).json({ ok: false, error: 'Kayıt bulunamadı.' });
     }
-    if (sahip.tur === 'bayi') {
-      const f = await pool.query('SELECT id FROM firmalar WHERE id = $1 AND bayi_id = $2', [hedefFirmaId, sahip.bayiId]);
-      if (!f.rows.length) return res.status(403).json({ ok: false, error: 'Yetkiniz yok.' });
-    } else if (hedefFirmaId !== sahip.firmaId) {
-      return res.status(403).json({ ok: false, error: 'Yetkiniz yok.' });
-    }
+    const yetkili = sahip.tur === 'bayi' ? kart.bayi_id === sahip.bayiId : kart.firma_id === sahip.firmaId;
+    if (!yetkili) return res.status(403).json({ ok: false, error: 'Yetkiniz yok.' });
+    req.sahip = sahip;
+    // Firma yetkilisi zaten onay veren kişidir, kendi yazımı için onay aranmaz
+    req.kart = { ...kart, tip, id: Number(id), onayGerekli: kart.onay_gerekli && kart.yazildi && sahip.tur !== 'firma' };
+    next();
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ ok: false, error: 'Sunucu hatası.' });
+  }
+}
 
-    if (tip === 'calisan') {
-      await pool.query(
-        'UPDATE calisanlar SET karta_yazildi = true, kart_kilitli = $1, kart_yazma_tarihi = NOW() WHERE id = $2',
-        [kilitli, id]
-      );
-    } else {
-      const kolonOn = tip === 'musteri' ? 'musteri' : 'eczaci';
-      await pool.query(
-        `UPDATE eczaneler SET ${kolonOn}_karta_yazildi = true, ${kolonOn}_kart_kilitli = $1, ${kolonOn}_kart_yazma_tarihi = NOW() WHERE id = $2`,
-        [kilitli, id]
-      );
+const kartIzinLimiter = createJsonLimiter('Çok fazla işlem yaptınız. Lütfen biraz sonra tekrar deneyin.');
+
+// Uygulama karta yazmadan ÖNCE sorar. talep_durumu: null | beklemede | onaylandi
+router.post('/kart-yazma-izni', kartIzinLimiter, kartYetkisi, async (req, res) => {
+  const { tip, id, onayGerekli } = req.kart;
+  try {
+    const talep = onayGerekli ? await acikTalepGetir(tip, id) : null;
+    res.json({ ok: true, izin: !onayGerekli || talep?.durum === 'onaylandi', talep_durumu: talep?.durum || null });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ ok: false, error: 'Sunucu hatası.' });
+  }
+});
+
+router.post('/kart-yazma-talebi', kartIzinLimiter, kartYetkisi, async (req, res) => {
+  const { tip, id, firma_id, onayGerekli } = req.kart;
+  if (!onayGerekli) return res.json({ ok: true, izin: true, talep_durumu: null });
+  try {
+    const talep = await acikTalepGetir(tip, id) || await talepAc({
+      firmaId: firma_id, tip, id, isteyenCalisanId: req.sahip.calisanId,
+      neden: String(req.body.neden || '').trim().slice(0, 300) || null,
+    });
+    res.json({ ok: true, izin: talep?.durum === 'onaylandi', talep_durumu: talep?.durum || null });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ ok: false, error: 'Sunucu hatası.' });
+  }
+});
+
+router.post('/kart-yazildi', kartYazildiLimiter, kartYetkisi, async (req, res) => {
+  const kilitli = req.body.kilitli === true || req.body.kilitli === 'true';
+  const { tip, id, ad, firma_id } = req.kart;
+  // Uygulama yazımdan sonra kilitlemeyi ayrı bildirir; kilitleme yeni bir kopya değildir
+  const sadeceKilitleme = req.kart.yazildi && !req.kart.kilitli && kilitli;
+  try {
+    if (req.kart.onayGerekli && !sadeceKilitleme && !(await onayiKullan(tip, id))) {
+      await islemKaydet(firma_id, 'onaysiz_kart_yazimi', tip, id, ad);
+      return res.status(409).json({ ok: false, error: 'Bu kart daha önce yazılmış. Yeniden yazmak için yönetici onayı gerekli.' });
+    }
+    await kartiYazildiIsaretle(tip, id, kilitli);
+    if (req.kart.yazildi && !sadeceKilitleme) {
+      await islemKaydet(firma_id, 'kart_yeniden_yazildi', tip, id, ad);
     }
     res.json({ ok: true });
   } catch (err) {

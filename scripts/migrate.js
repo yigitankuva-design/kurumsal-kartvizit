@@ -183,6 +183,33 @@ async function migrate() {
     )`,
     `ALTER TABLE firmalar ADD COLUMN IF NOT EXISTS tema_renk TEXT DEFAULT '#c8a84b'`,
     `ALTER TABLE firmalar ADD COLUMN IF NOT EXISTS tema_isik_seviyesi INTEGER DEFAULT 50`,
+    `ALTER TABLE urunler ADD COLUMN IF NOT EXISTS silindi_mi BOOLEAN DEFAULT false`,
+    `ALTER TABLE eczaneler ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION`,
+    `ALTER TABLE eczaneler ADD COLUMN IF NOT EXISTS lng DOUBLE PRECISION`,
+    `ALTER TABLE ziyaretler ADD COLUMN IF NOT EXISTS tek_kullanimlik BOOLEAN DEFAULT false`,
+    `ALTER TABLE firmalar ADD COLUMN IF NOT EXISTS okutma_baglantisi_zorunlu BOOLEAN DEFAULT false`,
+    `ALTER TABLE firmalar ADD COLUMN IF NOT EXISTS kart_kopyalama_onayli BOOLEAN DEFAULT false`,
+    `CREATE TABLE IF NOT EXISTS okutma_baglantilari (
+      id                  SERIAL PRIMARY KEY,
+      token_ozeti         TEXT UNIQUE NOT NULL,
+      calisan_id          INTEGER NOT NULL REFERENCES calisanlar(id) ON DELETE CASCADE,
+      eczane_id           INTEGER NOT NULL REFERENCES eczaneler(id) ON DELETE CASCADE,
+      son_gecerlilik      TIMESTAMP NOT NULL,
+      kullanilma_tarihi   TIMESTAMP,
+      created_at          TIMESTAMP DEFAULT NOW()
+    )`,
+    `CREATE TABLE IF NOT EXISTS kart_yazma_talepleri (
+      id                  SERIAL PRIMARY KEY,
+      firma_id            INTEGER NOT NULL REFERENCES firmalar(id) ON DELETE CASCADE,
+      tip                 TEXT NOT NULL CHECK (tip IN ('calisan', 'musteri', 'eczaci')),
+      hedef_id            INTEGER NOT NULL,
+      isteyen_calisan_id  INTEGER REFERENCES calisanlar(id) ON DELETE SET NULL,
+      neden               TEXT,
+      durum               TEXT NOT NULL DEFAULT 'beklemede' CHECK (durum IN ('beklemede', 'onaylandi', 'reddedildi', 'kullanildi')),
+      created_at          TIMESTAMP DEFAULT NOW(),
+      karar_tarihi        TIMESTAMP
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS kart_yazma_talepleri_tek_bekleyen ON kart_yazma_talepleri (tip, hedef_id) WHERE durum = 'beklemede'`,
   ];
 
   for (const sql of migrations) {

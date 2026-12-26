@@ -187,7 +187,7 @@ describe('Kurumsal panel uçları', () => {
     const ws = wb.worksheets[0];
     const rows = [];
     ws.eachRow((row) => rows.push(row.values.slice(1)));
-    expect(rows[0]).toEqual(['Temsilci', 'Eczane', 'Tarih', 'Not']);
+    expect(rows[0]).toEqual(['Temsilci', 'Eczane', 'Tarih', 'Not', 'Konum', 'Mesafe (m)', 'Tek Kullanımlık Bağlantı']);
     expect(rows.length).toBeGreaterThan(1); // önceki testte eklenen ziyaret satırı dahil
   });
 
@@ -206,7 +206,7 @@ describe('Kurumsal panel uçları', () => {
     const sayfaAdlari = wb.worksheets.map(ws => ws.name);
     expect(sayfaAdlari).toEqual(['Özet', 'Mümessil Performansı', 'Ziyaretler', 'Eczane Özeti', 'Temsilci Özeti', 'İndirim Kullanımı']);
     const ziyaretlerSayfa = wb.getWorksheet('Ziyaretler');
-    expect(ziyaretlerSayfa.getRow(1).values.slice(1)).toEqual(['Temsilci', 'Eczane', 'Tarih', 'Not']);
+    expect(ziyaretlerSayfa.getRow(1).values.slice(1)).toEqual(['Temsilci', 'Eczane', 'Tarih', 'Not', 'Konum', 'Mesafe (m)', 'Tek Kullanımlık Bağlantı']);
   });
 
   test('basic firma gelişmiş rapor Excel\'ine erişemez', async () => {
